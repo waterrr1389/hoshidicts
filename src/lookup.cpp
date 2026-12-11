@@ -6,8 +6,10 @@
 #include <climits>
 #include <cstddef>
 #include <map>
+#include <optional>
 #include <ranges>
 #include <sstream>
+#include <string_view>
 #include <tuple>
 #include <utility>
 
@@ -21,10 +23,6 @@ struct EffectivePosConditions {
   uint32_t conditions;
 };
 
-struct TermMetadata {
-  std::vector<FrequencyEntry> frequencies;
-  std::vector<PitchEntry> pitches;
-};
 
 std::vector<std::string> split_whitespace(const std::string& str) {
   std::vector<std::string> result;
@@ -109,6 +107,39 @@ std::vector<int> get_freq_values_for_dict(const TermResult& term, const std::str
   return {INT_MAX};
 }
 
+std::optional<int> get_freq_value_for_dict(const TermResult& term, std::string_view dictionary_name, bool descending) {
+  std::optional<int> frequency;
+  for (const auto& frequency_entry : term.frequencies) {
+    if (frequency_entry.dict_name != dictionary_name || frequency_entry.frequencies.empty()) {
+      continue;
+    }
+
+    for (const auto& candidate : frequency_entry.frequencies) {
+      if (candidate.value < 0) {
+        continue;
+      }
+      frequency = frequency.has_value() ? std::optional<int>(descending ? std::max(*frequency, candidate.value)
+                                                                        : std::min(*frequency, candidate.value))
+                                        : std::optional<int>(candidate.value);
+    }
+  }
+
+  return frequency;
+}
+
+bool matches_primary_reading(const TermResult& term, std::string_view primary_reading) {
+  return term.reading == primary_reading;
+}
+
+// Characters at the end of variant that the deinflection replaced.
+size_t rewritten_chars(std::string_view variant, std::string_view deinflected) {
+  auto it = std::ranges::mismatch(variant, deinflected).in1;
+  while (it != variant.begin() && it != variant.end() && (*it & 0xc0) == 0x80) {
+    --it;
+  }
+  return utf8::distance(it, variant.end());
+}
+
 bool is_v2_redirect_only_glossary(const GlossaryEntry& glossary) {
   return glossary.dictionary_format_version >= 2 && !glossary.redirects.empty() && glossary.compressed_size == 0 &&
          glossary.glossary.empty();
@@ -164,6 +195,7 @@ void merge_term_rules(TermResult& target, const std::string& source_rules) {
 
 void merge_term_data(TermResult& target, TermResult source) {
   merge_term_rules(target, source.rules);
+  target.score = std::max(target.score, source.score);
   merge_term_glossaries(target, std::move(source));
 }
 
@@ -314,10 +346,11 @@ TraceSortKey best_trace_sort_key(const LookupResult& result) {
 
 }
 
-std::vector<LookupResult> Lookup::lookup(const std::string& lookup_string, int max_results, size_t scan_length) const {
+std::vector<LookupResult> Lookup::lookup(const std::string& lookup_string, int max_results, size_t scan_length,
+                                         const LookupOptions& options) const {
   std::map<LookupResultKey, LookupResult> result_map;
   std::map<std::string, std::vector<TermResult>> raw_entries_cache;
-  std::map<HeadwordKey, TermMetadata> term_metadata_cache;
+  std::map<HeadwordKey, std::vector<FrequencyEntry>> frequency_cache;
 
   auto query_raw_entries_cached = [&](const std::string& expression) {
     const auto cached = raw_entries_cache.find(expression);
@@ -330,17 +363,18 @@ std::vector<LookupResult> Lookup::lookup(const std::string& lookup_string, int m
     return terms;
   };
 
-  auto add_term_metadata = [&](std::vector<TermResult>& terms) {
+  // Frequencies rank the results, so every matched term needs them; pitches
+  // are only read for the results that survive truncation.
+  auto add_term_frequencies = [&](std::vector<TermResult>& terms) {
     std::vector<TermResult> terms_to_query;
     std::vector<std::pair<size_t, HeadwordKey>> uncached_terms;
     std::map<HeadwordKey, size_t> uncached_query_indices;
 
     for (size_t i = 0; i < terms.size(); ++i) {
       auto key = make_headword_key(terms[i]);
-      const auto cached = term_metadata_cache.find(key);
-      if (cached != term_metadata_cache.end()) {
-        terms[i].frequencies = cached->second.frequencies;
-        terms[i].pitches = cached->second.pitches;
+      const auto cached = frequency_cache.find(key);
+      if (cached != frequency_cache.end()) {
+        terms[i].frequencies = cached->second;
         continue;
       }
 
@@ -356,18 +390,14 @@ std::vector<LookupResult> Lookup::lookup(const std::string& lookup_string, int m
     }
 
     query_.query_freq(terms_to_query);
-    query_.query_pitch(terms_to_query);
 
     for (const auto& [key, query_index] : uncached_query_indices) {
-      auto metadata = TermMetadata{.frequencies = terms_to_query[query_index].frequencies,
-                                   .pitches = terms_to_query[query_index].pitches};
-      term_metadata_cache.emplace(key, std::move(metadata));
+      frequency_cache.emplace(key, terms_to_query[query_index].frequencies);
     }
 
     for (const auto& [term_index, key] : uncached_terms) {
-      const auto cached = term_metadata_cache.find(key);
-      terms[term_index].frequencies = cached->second.frequencies;
-      terms[term_index].pitches = cached->second.pitches;
+      const auto cached = frequency_cache.find(key);
+      terms[term_index].frequencies = cached->second;
     }
   };
 
@@ -375,7 +405,7 @@ std::vector<LookupResult> Lookup::lookup(const std::string& lookup_string, int m
                               std::vector<TermResult> terms) {
     remove_dictionary_redirect_only_terms(terms);
     terms = merge_lookup_terms(std::move(terms));
-    add_term_metadata(terms);
+    add_term_frequencies(terms);
 
     for (auto& term : terms) {
       auto key = make_lookup_result_key(term);
@@ -407,10 +437,15 @@ std::vector<LookupResult> Lookup::lookup(const std::string& lookup_string, int m
 
   for (size_t i = std::min(scan_length, text_len); i > 0; i--) {
     std::string search_str(lookup_string.begin(), search_str_it);
-    auto processor_results = language_.preprocess(search_str);
+    char32_t next_char = search_str_it != lookup_string.end() ? utf8::peek_next(search_str_it, lookup_string.end()) : 0;
+    auto processor_results = language_.preprocess(search_str, next_char);
     for (auto& variant : processor_results) {
       auto deinflection_results = language_.deinflect(variant.text);
       for (auto& deinflection : deinflection_results) {
+        size_t rewritten = rewritten_chars(variant.text, deinflection.text);
+        if (rewritten > variant.max_rewrite || (rewritten > 0 && rewritten < variant.min_rewrite)) {
+          continue;
+        }
         auto postprocessor_results = language_.postprocess(deinflection.text);
         for (auto& postprocessed : postprocessor_results) {
           auto terms = query_raw_entries_cached(postprocessed.text);
@@ -435,39 +470,91 @@ std::vector<LookupResult> Lookup::lookup(const std::string& lookup_string, int m
   }
 
   auto results = result_map | std::views::values | std::views::as_rvalue | std::ranges::to<std::vector>();
-  const auto freq_dict_order = query_.get_freq_dict_order();
-  auto middle_iter = std::ranges::next(results.begin(), max_results, results.end());
-  std::ranges::partial_sort(results, middle_iter, [&freq_dict_order](const auto& a, const auto& b) {
-    auto len_a = utf8::distance(a.matched.begin(), a.matched.end());
-    auto len_b = utf8::distance(b.matched.begin(), b.matched.end());
-    if (len_a != len_b) {
-      return len_a > len_b;
-    }
-
-    auto trace_key_a = best_trace_sort_key(a);
-    auto trace_key_b = best_trace_sort_key(b);
-    if (trace_key_a != trace_key_b) {
-      return trace_key_a < trace_key_b;
-    }
-
-    for (const auto& dict_name : freq_dict_order) {
-      const auto freq_a = get_freq_values_for_dict(a.term, dict_name);
-      const auto freq_b = get_freq_values_for_dict(b.term, dict_name);
-      if (freq_a != freq_b) {
-        return freq_a < freq_b;
+  std::vector<std::string> auto_frequency_dictionaries;
+  std::optional<std::string_view> frequency_dictionary;
+  bool frequency_descending = false;
+  switch (options.frequency_order) {
+    case LookupFrequencyOrder::Auto:
+      auto_frequency_dictionaries = query_.get_freq_dict_order();
+      break;
+    case LookupFrequencyOrder::Ascending:
+    case LookupFrequencyOrder::Descending:
+      if (options.frequency_dictionary.has_value()) {
+        const auto selected =
+            std::ranges::find(query_.freq_dicts_, *options.frequency_dictionary, &DictionaryQuery::Dictionary::name);
+        if (selected != query_.freq_dicts_.end()) {
+          frequency_dictionary = selected->name;
+          frequency_descending = options.frequency_order == LookupFrequencyOrder::Descending;
+        }
       }
-    }
+      break;
+    case LookupFrequencyOrder::Disabled:
+      break;
+  }
+  std::string_view primary_reading;
+  if (options.primary_reading.has_value()) {
+    primary_reading = *options.primary_reading;
+  }
+  const size_t retained_count = std::min(results.size(), static_cast<size_t>(std::max(max_results, 0)));
+  auto middle_iter = std::ranges::next(results.begin(), static_cast<std::ptrdiff_t>(retained_count));
+  std::ranges::partial_sort(
+      results, middle_iter,
+      [&auto_frequency_dictionaries, frequency_dictionary, frequency_descending, primary_reading](const auto& a,
+                                                                                                  const auto& b) {
+        if (!primary_reading.empty()) {
+          const bool primary_a = matches_primary_reading(a.term, primary_reading);
+          const bool primary_b = matches_primary_reading(b.term, primary_reading);
+          if (primary_a != primary_b) {
+            return primary_a;
+          }
+        }
 
-    auto a_reading_expr_match = a.term.expression == a.term.reading;
-    auto b_reading_expr_match = b.term.expression == b.term.reading;
-    return a_reading_expr_match > b_reading_expr_match;
-  });
+        auto len_a = utf8::distance(a.matched.begin(), a.matched.end());
+        auto len_b = utf8::distance(b.matched.begin(), b.matched.end());
+        if (len_a != len_b) {
+          return len_a > len_b;
+        }
 
-  if (results.size() > static_cast<size_t>(max_results)) {
-    results.resize(max_results);
+        auto trace_key_a = best_trace_sort_key(a);
+        auto trace_key_b = best_trace_sort_key(b);
+        if (trace_key_a != trace_key_b) {
+          return trace_key_a < trace_key_b;
+        }
+
+        for (const auto& dict_name : auto_frequency_dictionaries) {
+          const auto freq_a = get_freq_values_for_dict(a.term, dict_name);
+          const auto freq_b = get_freq_values_for_dict(b.term, dict_name);
+          if (freq_a != freq_b) {
+            return freq_a < freq_b;
+          }
+        }
+
+        if (frequency_dictionary.has_value()) {
+          const auto freq_a = get_freq_value_for_dict(a.term, *frequency_dictionary, frequency_descending);
+          const auto freq_b = get_freq_value_for_dict(b.term, *frequency_dictionary, frequency_descending);
+          if (freq_a.has_value() != freq_b.has_value()) {
+            return freq_a.has_value();
+          }
+          if (freq_a.has_value() && *freq_a != *freq_b) {
+            return frequency_descending ? *freq_a > *freq_b : *freq_a < *freq_b;
+          }
+        }
+
+        if (a.term.score != b.term.score) {
+          return a.term.score > b.term.score;
+        }
+
+        auto a_reading_expr_match = a.term.expression == a.term.reading;
+        auto b_reading_expr_match = b.term.expression == b.term.reading;
+        return a_reading_expr_match > b_reading_expr_match;
+      });
+
+  if (results.size() > retained_count) {
+    results.resize(retained_count);
   }
 
   for (auto& r : results) {
+    query_.query_pitch(r.term);
     query_.materialize(r.term);
   }
   std::erase_if(results, [](const LookupResult& result) { return result.term.glossaries.empty(); });

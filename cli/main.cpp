@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 
+#include "../src/path_utils.hpp"
 #include "hoshidicts/importer.hpp"
 #include "hoshidicts/language.hpp"
 #include "hoshidicts/lookup.hpp"
@@ -55,8 +56,8 @@ void print_usage(const char* program) {
 }
 
 void cmd_import(const std::string& path) {
-  std::filesystem::path zip_path(path);
-  std::string output_dir = zip_path.parent_path().string();
+  std::filesystem::path zip_path = path_utils::from_utf8(path);
+  std::string output_dir = path_utils::to_utf8(zip_path.parent_path());
   if (output_dir.empty()) {
     output_dir = ".";
   }
@@ -64,17 +65,15 @@ void cmd_import(const std::string& path) {
 
   if (result.success) {
     std::cout << std::format("title: {}\n", result.title);
-    std::cout << std::format("term_count: {}\n", result.term_count);
-    std::cout << std::format("meta_count: {}\n", result.meta_count);
-    std::cout << std::format("freq_count: {}\n", result.freq_count);
-    std::cout << std::format("pitch_count: {}\n", result.pitch_count);
-    std::cout << std::format("kanji_count: {}\n", result.kanji_count);
-    std::cout << std::format("media_count: {}\n", result.media_count);
+    std::cout << std::format("term_count: {}\n", result.summary.counts.terms.total);
+    std::cout << std::format("meta_count: {}\n", result.summary.counts.termMeta["total"]);
+    std::cout << std::format("freq_count: {}\n", result.summary.counts.termMeta["freq"]);
+    std::cout << std::format("pitch_count: {}\n",
+                             result.summary.counts.termMeta["pitch"] + result.summary.counts.termMeta["ipa"]);
+    std::cout << std::format("kanji_count: {}\n", result.summary.counts.kanji.total);
+    std::cout << std::format("media_count: {}\n", result.summary.counts.media.total);
   } else {
-    std::cout << std::format("could not import dictionary:\n");
-    for (const auto& error : result.errors) {
-      std::cout << std::format(" {}\n", error);
-    }
+    std::cout << std::format("could not import dictionary: {}\n", result.error);
   }
 }
 
@@ -96,7 +95,7 @@ void cmd_deinflect(const std::string& language_id, const std::string& inflected)
 
 void cmd_preprocess(const std::string& language_id, const std::string& text) {
   const auto& language = language::get(language_id);
-  auto results = language.preprocess(text);
+  auto results = language.preprocess(text, 0);
 
   std::cout << std::format("preprocessing for: {} language: {} length: {}\n", text, language.id(),
                            utf8::distance(text.begin(), text.end()));

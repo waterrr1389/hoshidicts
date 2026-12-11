@@ -1,16 +1,27 @@
 #pragma once
 #include <cstdint>
 #include <glaze/glaze.hpp>
+#include <optional>
 #include <string_view>
 #include <vector>
 
 struct Index {
   std::string_view title;
-  int format = 3;
+  std::optional<int> format;
+  std::optional<int> version;
   std::string_view revision;
-  bool isUpdatable;
-  std::string_view indexUrl;
-  std::string_view downloadUrl;
+  std::optional<std::string_view> minimumYomitanVersion;
+  bool sequenced = false;
+  std::optional<bool> isUpdatable;
+  std::optional<std::string_view> indexUrl;
+  std::optional<std::string_view> downloadUrl;
+  std::optional<std::string_view> author;
+  std::optional<std::string_view> url;
+  std::optional<std::string_view> description;
+  std::optional<std::string_view> attribution;
+  std::optional<std::string_view> sourceLanguage;
+  std::optional<std::string_view> targetLanguage;
+  std::optional<std::string_view> frequencyMode;
 };
 
 struct Term {
@@ -18,7 +29,7 @@ struct Term {
   std::string_view reading;
   std::optional<std::string_view> definition_tags;
   std::string_view rules;
-  int score = 0;
+  double score = 0;
   glz::raw_json_view glossary;
   int64_t sequence = 0;
   std::string_view term_tags;
@@ -53,9 +64,16 @@ struct ParsedFrequency {
   std::string display_value;
 };
 
+struct ParsedAccent {
+  int position = 0;
+  std::string pattern;
+  std::vector<int> nasal;
+  std::vector<int> devoice;
+};
+
 struct ParsedPitch {
   std::string_view reading;
-  std::vector<int> pitches;
+  std::vector<ParsedAccent> pitches;
   std::vector<std::string_view> transcriptions;
 };
 

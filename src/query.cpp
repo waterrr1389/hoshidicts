@@ -3,21 +3,26 @@
 #include <ankerl/unordered_dense.h>
 #include <zstd.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <ranges>
 #include <string_view>
 #include <utility>
 #include <vector>
 
-#include "hash/hash.hpp"
+#include "hash/phf.hpp"
+#include "hoshidicts/importer.hpp"
 #include "json/yomitan_parser.hpp"
 #include "memory/memory.hpp"
+#include "path_utils.hpp"
 
 namespace {
 template <typename T>
@@ -33,24 +38,85 @@ std::string_view read_str(const uint8_t*& addr, uint32_t len) {
   addr += len;
   return result;
 }
+
+std::vector<int> read_ints(const uint8_t*& addr) {
+  std::vector<int> result(read_val<uint16_t>(addr));
+  for (int& value : result) {
+    value = read_val<int32_t>(addr);
+  }
+  return result;
+}
+
+bool read_frequency(uint8_t type, const uint8_t* addr, ParsedFrequency& out) {
+  if (type == 1) {
+    auto size = read_val<uint32_t>(addr);
+    return yomitan_parser::parse_frequency(read_str(addr, size), out);
+  }
+  auto reading_len = read_val<uint16_t>(addr);
+  out.reading = read_str(addr, reading_len);
+  out.value = read_val<int32_t>(addr);
+  auto display_len = read_val<uint16_t>(addr);
+  out.display_value = read_str(addr, display_len);
+  return true;
+}
+
+bool read_pitch(uint8_t type, const uint8_t* addr, ParsedPitch& out) {
+  if (type == 1) {
+    auto size = read_val<uint32_t>(addr);
+    return yomitan_parser::parse_pitch(read_str(addr, size), out);
+  }
+  auto reading_len = read_val<uint16_t>(addr);
+  out.reading = read_str(addr, reading_len);
+  out.pitches.resize(read_val<uint16_t>(addr));
+  for (auto& accent : out.pitches) {
+    accent.position = read_val<int32_t>(addr);
+    auto pattern_len = read_val<uint16_t>(addr);
+    accent.pattern = read_str(addr, pattern_len);
+    accent.nasal = read_ints(addr);
+    accent.devoice = read_ints(addr);
+  }
+  return true;
+}
+
+bool read_ipa(uint8_t type, const uint8_t* addr, ParsedPitch& out) {
+  if (type == 1) {
+    auto size = read_val<uint32_t>(addr);
+    return yomitan_parser::parse_ipa(read_str(addr, size), out);
+  }
+  auto reading_len = read_val<uint16_t>(addr);
+  out.reading = read_str(addr, reading_len);
+  out.transcriptions.resize(read_val<uint16_t>(addr));
+  for (auto& transcription : out.transcriptions) {
+    auto len = read_val<uint16_t>(addr);
+    transcription = read_str(addr, len);
+  }
+  return true;
+}
+
+ZSTD_DCtx* thread_dctx() {
+  static thread_local std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> ctx(ZSTD_createDCtx(), ZSTD_freeDCtx);
+  return ctx.get();
+}
 }
 
 struct DictionaryQuery::DictionaryData {
-  uint8_t format_version = 1;
-  hash::linear table;
-  hash::bloom bloom;
+  int version;
+  hash::phf table;
   memory::mapped_file blobs;
-  memory::mapped_file hash_table;
-  memory::mapped_file bloom_filter;
-  memory::mapped_file media;
+  memory::mapped_file phf_table;
   memory::mapped_file media_index;
+  std::mutex media_mutex;
+  ankerl::unordered_dense::map<uint64_t, memory::mapped_file> media_views;
+  ZSTD_DDict* zstd_dict = nullptr;
 
   ~DictionaryData() {
     memory::unmap(blobs);
-    memory::unmap(hash_table);
-    memory::unmap(bloom_filter);
-    memory::unmap(media);
+    memory::unmap(phf_table);
     memory::unmap(media_index);
+    for (const auto& [offset, view] : media_views) {
+      memory::unmap(view);
+    }
+    ZSTD_freeDDict(zstd_dict);
   }
 };
 
@@ -66,51 +132,74 @@ DictionaryQuery::Dictionary::~Dictionary() = default;
 DictionaryQuery::Dictionary::Dictionary(Dictionary&&) noexcept = default;
 DictionaryQuery::Dictionary& DictionaryQuery::Dictionary::operator=(Dictionary&&) noexcept = default;
 
-void DictionaryQuery::add_dict(const std::string& path, DictionaryType type) {
-  const bool has_v2_format = std::filesystem::is_regular_file(path + "/.hoshidicts_2");
-  const bool has_v1_format = std::filesystem::is_regular_file(path + "/.hoshidicts_1");
-  if (!has_v2_format && !has_v1_format) {
+void DictionaryQuery::add_dict(const std::string& path_utf8, DictionaryType type) {
+  try {
+    add_dict_(path_utf8, type);
+  } catch (const std::exception&) {
+  }
+}
+
+void DictionaryQuery::add_dict_(const std::string& path_utf8, DictionaryType type) {
+  const std::filesystem::path path = path_utils::from_utf8(path_utf8);
+  int version = 0;
+  if (std::filesystem::is_regular_file(path / ".hoshidicts_5")) {
+    version = 5;
+  } else if (std::filesystem::is_regular_file(path / ".hoshidicts_4")) {
+    version = 4;
+  } else if (std::filesystem::is_regular_file(path / ".hoshidicts_3")) {
+    version = 3;
+  } else if (std::filesystem::is_regular_file(path / ".hoshidicts_2")) {
+    version = 2;
+  } else if (std::filesystem::is_regular_file(path / ".hoshidicts_1")) {
+    version = 1;
+  } else {
     return;
   }
 
   Dictionary dict;
-  Index index;
-  std::string buf{};
-  if (glz::read_file_json(index, path + "/index.json", buf)) {
+  dict.path = path_utf8;
+  Summary summary;
+  std::ifstream index_file(path / "index.json", std::ios::binary);
+  if (!index_file) {
+    return;
+  }
+  std::string buf(std::istreambuf_iterator<char>(index_file), {});
+  if (glz::read<glz::opts{.error_on_unknown_keys = false}>(summary, buf)) {
     return;
   }
 
-  dict.name = index.title.empty() ? std::filesystem::path(path).stem().string() : index.title;
-  if (std::filesystem::exists(path + "/styles.css")) {
-    std::ifstream f(path + "/styles.css");
+  dict.name = summary.title.empty() ? path_utils::to_utf8(path.stem()) : summary.title;
+  dict.styles = summary.styles;
+  if (dict.styles.empty() && std::filesystem::exists(path / "styles.css")) {
+    std::ifstream f(path / "styles.css");
     dict.styles = std::string(std::istreambuf_iterator<char>(f), {});
   }
 
   dict.data = std::make_unique<DictionaryData>();
-  dict.data->format_version = has_v2_format ? 2 : 1;
+  dict.data->version = version;
 
-  dict.data->hash_table = memory::map_rd(path + "/hash.table");
-  if (!dict.data->hash_table) {
+  if (!std::filesystem::exists(path / "phf.table") && !hash::phf::migrate(path)) {
     return;
   }
-  dict.data->table.load(dict.data->hash_table.data);
-
-  dict.data->bloom_filter = memory::map_rd(path + "/bloom.filter");
-  if (!dict.data->bloom_filter) {
-    hash::bloom::build_to_file(dict.data->table.populated(), path + "/bloom.filter");
-    dict.data->bloom_filter = memory::map_rd(path + "/bloom.filter");
+  dict.data->phf_table = memory::map_rd(path / "phf.table");
+  if (!dict.data->phf_table) {
+    return;
   }
-  dict.data->bloom.load(dict.data->bloom_filter.data);
-  dict.data->table.set_bloom(&dict.data->bloom);
+  if (!dict.data->table.load(dict.data->phf_table.data, dict.data->phf_table.size)) {
+    return;
+  }
 
-  dict.data->blobs = memory::map_rd(path + "/blobs.bin");
+  dict.data->blobs = memory::map_rd(path / "blobs.bin");
   if (!dict.data->blobs) {
     return;
   }
 
-  dict.data->media = memory::map_rd(path + "/media.bin");
-  if (dict.data->media) {
-    dict.data->media_index = memory::map_rd(path + "/media.idx");
+  dict.data->media_index = memory::map_rd(path / "media.idx");
+
+  if (std::filesystem::exists(path / "dict.zstd")) {
+    std::ifstream f(path / "dict.zstd", std::ios::binary);
+    const std::string blob(std::istreambuf_iterator<char>(f), {});
+    dict.data->zstd_dict = ZSTD_createDDict(blob.data(), blob.size());
   }
 
   switch (type) {
@@ -141,8 +230,37 @@ void DictionaryQuery::add_kanji_dict(const std::string& path) {
   add_dict(path, DictionaryQuery::DictionaryType::KANJI);
 }
 
+size_t DictionaryQuery::remove_dict(const std::string& path) {
+  size_t removed = 0;
+  for (auto* dicts : {&term_dicts_, &freq_dicts_, &pitch_dicts_, &kanji_dicts_}) {
+    removed += std::erase_if(*dicts, [&path](const Dictionary& d) { return d.path == path; });
+  }
+  return removed;
+}
+
+bool DictionaryQuery::set_dict_order(const std::vector<std::string>& paths) {
+  for (const auto& path : paths) {
+    const auto loaded = [&path](const std::vector<Dictionary>& dicts) {
+      return std::ranges::any_of(dicts, [&path](const Dictionary& d) { return d.path == path; });
+    };
+    if (!loaded(term_dicts_) && !loaded(freq_dicts_) && !loaded(pitch_dicts_) && !loaded(kanji_dicts_)) {
+      return false;
+    }
+  }
+  const auto rank = [&paths](const Dictionary& d) {
+    const auto it = std::ranges::find(paths, d.path);
+    return it == paths.end() ? paths.size() : static_cast<size_t>(it - paths.begin());
+  };
+  for (auto* dicts : {&term_dicts_, &freq_dicts_, &pitch_dicts_, &kanji_dicts_}) {
+    std::ranges::stable_sort(*dicts, {}, rank);
+  }
+  return true;
+}
+
 std::vector<TermResult> DictionaryQuery::query(const std::string& expression) const {
   auto results = query_raw(expression);
+  query_freq(results);
+  query_pitch(results);
   for (auto& term : results) {
     materialize(term);
   }
@@ -150,28 +268,25 @@ std::vector<TermResult> DictionaryQuery::query(const std::string& expression) co
 }
 
 std::vector<TermResult> DictionaryQuery::query_raw(const std::string& expression) const {
-  auto results = merge_term_entries(query_raw_entries(expression));
-  query_freq(results);
-  query_pitch(results);
-
-  return results;
+  return merge_term_entries(query_raw_entries(expression));
 }
 
+// One result per stored record, unmerged, so a lookup can follow each
+// record's redirects separately.
 std::vector<TermResult> DictionaryQuery::query_raw_entries(const std::string& expression) const {
   std::vector<TermResult> results;
-  for (const auto& [name, styles, data] : term_dicts_) {
-    uint64_t offset_addr = data->table(expression);
-    if (offset_addr == 0) {
+  for (const auto& [path, name, styles, data] : term_dicts_) {
+    auto location = data->table(expression);
+    if (!location) {
       continue;
     }
-    const uint8_t* index_addr = data->blobs.data + offset_addr;
+    const uint8_t* index_addr = data->blobs.data + location->offset;
 
-    auto count = read_val<uint32_t>(index_addr);
+    uint32_t count = location->single ? 1 : read_val<uint32_t>(index_addr);
     for (uint32_t i = 0; i < count; i++) {
-      auto offset = read_val<uint64_t>(index_addr);
-      const uint8_t* blob_addr = data->blobs.data + offset;
+      const uint8_t* blob_addr = location->single ? index_addr : data->blobs.data + read_val<uint64_t>(index_addr);
 
-      // first byte encodes term (0) or meta (1) entry
+      // first byte encodes term (0), meta (1 or 3) or kanji (2) entry
       auto type = read_val<uint8_t>(blob_addr);
       if (type != 0) {
         continue;
@@ -205,9 +320,10 @@ std::vector<TermResult> DictionaryQuery::query_raw_entries(const std::string& ex
       entry.term_tags = term_tags;
       entry.compressed_data = data->blobs.data + glossary_offset;
       entry.compressed_size = glossary_size;
-      entry.dictionary_format_version = data->format_version;
+      entry.dictionary_format_version = static_cast<uint8_t>(data->version);
+      entry.zstd_dict = data->zstd_dict;
 
-      if (data->format_version >= 2) {
+      if (data->version >= 2) {
         const auto redirect_count = read_val<uint32_t>(blob_addr);
         entry.redirects.reserve(redirect_count);
         for (uint32_t redirect_index = 0; redirect_index < redirect_count; ++redirect_index) {
@@ -227,9 +343,15 @@ std::vector<TermResult> DictionaryQuery::query_raw_entries(const std::string& ex
         }
       }
 
+      int score = 0;
+      if (data->version >= 3) {
+        score = read_val<int32_t>(blob_addr);
+      }
+
       results.push_back({.expression = std::string(expr),
                          .reading = std::string(reading),
                          .rules = std::string(rules),
+                         .score = score,
                          .glossaries = {std::move(entry)},
                          .frequencies = {}});
     }
@@ -254,6 +376,7 @@ std::vector<TermResult> DictionaryQuery::merge_term_entries(std::vector<TermResu
       }
       it->second.rules += term.rules;
     }
+    it->second.score = std::max(it->second.score, term.score);
     it->second.glossaries.insert(it->second.glossaries.end(), std::make_move_iterator(term.glossaries.begin()),
                                  std::make_move_iterator(term.glossaries.end()));
   }
@@ -263,21 +386,20 @@ std::vector<TermResult> DictionaryQuery::merge_term_entries(std::vector<TermResu
 
 void DictionaryQuery::query_freq(std::vector<TermResult>& terms) const {
   for (auto& term : terms) {
-    for (const auto& [name, styles, data] : freq_dicts_) {
-      uint64_t offset_addr = data->table(term.expression);
-      if (offset_addr == 0) {
+    for (const auto& [path, name, styles, data] : freq_dicts_) {
+      auto location = data->table(term.expression);
+      if (!location) {
         continue;
       }
-      const uint8_t* index_addr = data->blobs.data + offset_addr;
-      auto count = read_val<uint32_t>(index_addr);
+      const uint8_t* index_addr = data->blobs.data + location->offset;
+      uint32_t count = location->single ? 1 : read_val<uint32_t>(index_addr);
 
       std::vector<Frequency> frequencies;
       for (uint32_t i = 0; i < count; i++) {
-        auto offset = read_val<uint64_t>(index_addr);
-        const uint8_t* blob_addr = data->blobs.data + offset;
+        const uint8_t* blob_addr = location->single ? index_addr : data->blobs.data + read_val<uint64_t>(index_addr);
 
         auto type = read_val<uint8_t>(blob_addr);
-        if (type != 1) {
+        if (type != 1 && type != 3) {
           continue;
         }
 
@@ -293,16 +415,12 @@ void DictionaryQuery::query_freq(std::vector<TermResult>& terms) const {
           continue;
         }
 
-        auto freq_data_size = read_val<uint32_t>(blob_addr);
-        std::string_view freq_data = read_str(blob_addr, freq_data_size);
-
         ParsedFrequency parsed;
-        if (yomitan_parser::parse_frequency(freq_data, parsed)) {
+        if (read_frequency(type, blob_addr, parsed)) {
           if (!parsed.reading.empty() && parsed.reading != term.reading) {
             continue;
           }
-          frequencies.emplace_back(
-              Frequency{.value = parsed.value, .display_value = std::string(parsed.display_value)});
+          frequencies.emplace_back(Frequency{.value = parsed.value, .display_value = std::move(parsed.display_value)});
         }
       }
       if (!frequencies.empty()) {
@@ -314,64 +432,67 @@ void DictionaryQuery::query_freq(std::vector<TermResult>& terms) const {
 
 void DictionaryQuery::query_pitch(std::vector<TermResult>& terms) const {
   for (auto& term : terms) {
-    for (const auto& [name, styles, data] : pitch_dicts_) {
-      uint64_t offset_addr = data->table(term.expression);
-      if (offset_addr == 0) {
+    query_pitch(term);
+  }
+}
+
+void DictionaryQuery::query_pitch(TermResult& term) const {
+  for (const auto& [path, name, styles, data] : pitch_dicts_) {
+    auto location = data->table(term.expression);
+    if (!location) {
+      continue;
+    }
+    const uint8_t* index_addr = data->blobs.data + location->offset;
+    uint32_t count = location->single ? 1 : read_val<uint32_t>(index_addr);
+
+    std::vector<Pitch> pitches;
+    std::vector<std::string> transcriptions;
+    for (uint32_t i = 0; i < count; i++) {
+      const uint8_t* blob_addr = location->single ? index_addr : data->blobs.data + read_val<uint64_t>(index_addr);
+
+      auto type = read_val<uint8_t>(blob_addr);
+      if (type != 1 && type != 3) {
         continue;
       }
-      const uint8_t* index_addr = data->blobs.data + offset_addr;
-      auto count = read_val<uint32_t>(index_addr);
 
-      std::vector<int> pitch_positions;
-      std::vector<std::string> transcriptions;
-      for (uint32_t i = 0; i < count; i++) {
-        auto offset = read_val<uint64_t>(index_addr);
-        const uint8_t* blob_addr = data->blobs.data + offset;
+      auto expr_len = read_val<uint16_t>(blob_addr);
+      std::string_view expr = read_str(blob_addr, expr_len);
+      if (expr != term.expression) {
+        continue;
+      }
 
-        auto type = read_val<uint8_t>(blob_addr);
-        if (type != 1) {
-          continue;
-        }
-
-        auto expr_len = read_val<uint16_t>(blob_addr);
-        std::string_view expr = read_str(blob_addr, expr_len);
-        if (expr != term.expression) {
-          continue;
-        }
-
-        auto mode_len = read_val<uint8_t>(blob_addr);
-        std::string_view mode = read_str(blob_addr, mode_len);
-        ParsedPitch parsed;
-        if (mode == "pitch") {
-          auto pitch_data_size = read_val<uint32_t>(blob_addr);
-          std::string_view pitch_data = read_str(blob_addr, pitch_data_size);
-
-          if (yomitan_parser::parse_pitch(pitch_data, parsed)) {
-            if (!parsed.reading.empty() && parsed.reading != term.reading) {
-              continue;
-            }
-            pitch_positions.insert(pitch_positions.end(), parsed.pitches.begin(), parsed.pitches.end());
+      auto mode_len = read_val<uint8_t>(blob_addr);
+      std::string_view mode = read_str(blob_addr, mode_len);
+      ParsedPitch parsed;
+      if (mode == "pitch") {
+        if (read_pitch(type, blob_addr, parsed)) {
+          if (!parsed.reading.empty() && parsed.reading != term.reading) {
+            continue;
           }
-        } else if (mode == "ipa") {
-          auto transcriptions_data_size = read_val<uint32_t>(blob_addr);
-          std::string_view transcriptions_data = read_str(blob_addr, transcriptions_data_size);
-          if (yomitan_parser::parse_ipa(transcriptions_data, parsed)) {
-            if (!parsed.reading.empty() && parsed.reading != term.reading) {
-              continue;
-            }
-            for (std::string_view transcription : parsed.transcriptions) {
-              transcriptions.emplace_back(transcription);
-            }
+          for (auto& accent : parsed.pitches) {
+            pitches.emplace_back(Pitch{.position = accent.position,
+                                       .pattern = std::move(accent.pattern),
+                                       .nasal = std::move(accent.nasal),
+                                       .devoice = std::move(accent.devoice)});
+          }
+        }
+      } else if (mode == "ipa") {
+        if (read_ipa(type, blob_addr, parsed)) {
+          if (!parsed.reading.empty() && parsed.reading != term.reading) {
+            continue;
+          }
+          for (std::string_view transcription : parsed.transcriptions) {
+            transcriptions.emplace_back(transcription);
           }
         }
       }
-      if (!pitch_positions.empty() || !transcriptions.empty()) {
-        term.pitches.emplace_back(PitchEntry{
-            .dict_name = name,
-            .pitch_positions = std::move(pitch_positions),
-            .transcriptions = std::move(transcriptions),
-        });
-      }
+    }
+    if (!pitches.empty() || !transcriptions.empty()) {
+      term.pitches.emplace_back(PitchEntry{
+          .dict_name = name,
+          .pitches = std::move(pitches),
+          .transcriptions = std::move(transcriptions),
+      });
     }
   }
 }
@@ -380,17 +501,16 @@ KanjiResult DictionaryQuery::query_kanji(const std::string& kanji) const {
   KanjiResult result;
   result.character = kanji;
 
-  for (const auto& [name, styles, data] : kanji_dicts_) {
-    uint64_t offset_addr = data->table(kanji);
-    if (offset_addr == 0) {
+  for (const auto& [path, name, styles, data] : kanji_dicts_) {
+    auto location = data->table(kanji);
+    if (!location) {
       continue;
     }
-    const uint8_t* index_addr = data->blobs.data + offset_addr;
-    auto count = read_val<uint32_t>(index_addr);
+    const uint8_t* index_addr = data->blobs.data + location->offset;
+    uint32_t count = location->single ? 1 : read_val<uint32_t>(index_addr);
 
     for (uint32_t i = 0; i < count; i++) {
-      auto offset = read_val<uint64_t>(index_addr);
-      const uint8_t* blob_addr = data->blobs.data + offset;
+      const uint8_t* blob_addr = location->single ? index_addr : data->blobs.data + read_val<uint64_t>(index_addr);
 
       auto type = read_val<uint8_t>(blob_addr);
       if (type != 2) {
@@ -441,7 +561,7 @@ KanjiResult DictionaryQuery::query_kanji(const std::string& kanji) const {
   return result;
 }
 
-std::string DictionaryQuery::decompress_glossary(const void* data, size_t size) {
+std::string DictionaryQuery::decompress_glossary(const void* data, size_t size, const ZSTD_DDict_s* dict) {
   if (!data || size == 0) {
     return "";
   }
@@ -454,7 +574,7 @@ std::string DictionaryQuery::decompress_glossary(const void* data, size_t size) 
   std::string result;
   result.resize(decompressed_size);
 
-  size_t actual_size = ZSTD_decompress(result.data(), result.size(), data, size);
+  size_t actual_size = ZSTD_decompress_usingDDict(thread_dctx(), result.data(), result.size(), data, size, dict);
   if (ZSTD_isError(actual_size)) {
     return "";
   }
@@ -468,7 +588,7 @@ void DictionaryQuery::materialize(TermResult& term) const {
     if (!g.glossary.empty()) {
       continue;
     }
-    g.glossary = decompress_glossary(g.compressed_data, g.compressed_size);
+    g.glossary = decompress_glossary(g.compressed_data, g.compressed_size, g.zstd_dict);
   }
 }
 
@@ -478,18 +598,22 @@ std::vector<char> DictionaryQuery::get_media_file(const std::string& dict_name, 
 }
 
 MediaFileView DictionaryQuery::get_media_file_view(const std::string& dict_name, const std::string& media_path) const {
-  for (const auto& [name, styles, data] : term_dicts_) {
+  for (const auto& [path, name, styles, data] : term_dicts_) {
     if (name != dict_name) {
       continue;
     }
 
-    if (!data->media || !data->media_index) {
+    const auto media_file = path_utils::from_utf8(path) / "media.bin";
+    const intptr_t media = memory::open_rd(media_file);
+    if (media == -1 || !data->media_index) {
       return {};
     }
 
     const uint8_t* ptr = data->media_index.data;
     auto count = read_val<uint32_t>(ptr);
 
+    MediaFileView result{};
+    std::string header(sizeof(uint16_t) + media_path.size() + sizeof(uint32_t), '\0');
     size_t left = 0;
     size_t right = count;
     while (left < right) {
@@ -497,20 +621,27 @@ MediaFileView DictionaryQuery::get_media_file_view(const std::string& dict_name,
       uint64_t record_offset;
       std::memcpy(&record_offset, data->media_index.data + sizeof(uint32_t) + mid * sizeof(uint64_t), sizeof(uint64_t));
 
-      const uint8_t* record = data->media.data + record_offset;
+      memory::read_at(media, record_offset, header.data(), header.size());
+      const auto* record = reinterpret_cast<const uint8_t*>(header.data());
       auto path_size = read_val<uint16_t>(record);
-      std::string_view indexed_path = read_str(record, path_size);
+      std::string_view indexed_path = read_str(record, std::min<size_t>(path_size, header.size() - sizeof(uint16_t)));
       if (indexed_path < media_path) {
         left = mid + 1;
       } else if (indexed_path > media_path) {
         right = mid;
       } else {
         auto blob_size = read_val<uint32_t>(record);
-        const char* blob_data = reinterpret_cast<const char*>(record);
-        return {.data = blob_data, .size = blob_size};
+        std::lock_guard lock(data->media_mutex);
+        auto& view = data->media_views[record_offset];
+        if (!view && blob_size > 0) {
+          view = memory::map_rd(media_file, record_offset + header.size(), blob_size);
+        }
+        result = {.data = reinterpret_cast<const char*>(view.data), .size = blob_size};
+        break;
       }
     }
-    return {};
+    memory::close_rd(media);
+    return result;
   }
   return {};
 }
