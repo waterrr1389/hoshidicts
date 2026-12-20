@@ -88,7 +88,14 @@ bool read_ipa(uint8_t type, const uint8_t* addr, ParsedPitch& out) {
   out.transcriptions.resize(read_val<uint16_t>(addr));
   for (auto& transcription : out.transcriptions) {
     auto len = read_val<uint16_t>(addr);
-    transcription = read_str(addr, len);
+    transcription.ipa = read_str(addr, len);
+    if (type == 4) {
+      transcription.tags.resize(read_val<uint16_t>(addr));
+      for (auto& tag : transcription.tags) {
+        auto tag_len = read_val<uint16_t>(addr);
+        tag = read_str(addr, tag_len);
+      }
+    }
   }
   return true;
 }
@@ -446,12 +453,12 @@ void DictionaryQuery::query_pitch(TermResult& term) const {
     uint32_t count = location->single ? 1 : read_val<uint32_t>(index_addr);
 
     std::vector<Pitch> pitches;
-    std::vector<std::string> transcriptions;
+    std::vector<Transcription> transcriptions;
     for (uint32_t i = 0; i < count; i++) {
       const uint8_t* blob_addr = location->single ? index_addr : data->blobs.data + read_val<uint64_t>(index_addr);
 
       auto type = read_val<uint8_t>(blob_addr);
-      if (type != 1 && type != 3) {
+      if (type != 1 && type != 3 && type != 4) {
         continue;
       }
 
@@ -481,8 +488,9 @@ void DictionaryQuery::query_pitch(TermResult& term) const {
           if (!parsed.reading.empty() && parsed.reading != term.reading) {
             continue;
           }
-          for (std::string_view transcription : parsed.transcriptions) {
-            transcriptions.emplace_back(transcription);
+          for (auto& transcription : parsed.transcriptions) {
+            transcriptions.emplace_back(
+                Transcription{.ipa = std::string(transcription.ipa), .tags = std::move(transcription.tags)});
           }
         }
       }

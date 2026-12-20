@@ -59,10 +59,17 @@ struct Pitch {
   std::vector<int> devoice;
 };
 
+struct Transcription {
+  std::string ipa;
+  // Tag names as the dictionary lists them, such as a dialect flag; empty for dictionaries imported
+  // before tags were stored.
+  std::vector<std::string> tags;
+};
+
 struct PitchEntry {
   std::string dict_name;
   std::vector<Pitch> pitches;
-  std::vector<std::string> transcriptions;
+  std::vector<Transcription> transcriptions;
 };
 
 struct TermResult {

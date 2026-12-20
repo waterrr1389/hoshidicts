@@ -79,12 +79,19 @@ typedef struct hd_pitch {
   size_t devoice_count;
 } hd_pitch;
 
+typedef struct hd_transcription_tags {
+  const hd_str* tags;
+  size_t tags_count;
+} hd_transcription_tags;
+
 typedef struct hd_pitch_entry {
   hd_str dict_name;
   const hd_pitch* pitches;
   size_t pitches_count;
   const hd_str* transcriptions;
   size_t transcriptions_count;
+  /* Parallel to transcriptions: the tag names of each transcription. */
+  const hd_transcription_tags* transcription_tags;
 } hd_pitch_entry;
 
 typedef struct hd_term_result {

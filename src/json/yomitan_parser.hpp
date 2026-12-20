@@ -71,10 +71,15 @@ struct ParsedAccent {
   std::vector<int> devoice;
 };
 
+struct ParsedTranscription {
+  std::string_view ipa;
+  std::vector<std::string> tags;
+};
+
 struct ParsedPitch {
   std::string_view reading;
   std::vector<ParsedAccent> pitches;
-  std::vector<std::string_view> transcriptions;
+  std::vector<ParsedTranscription> transcriptions;
 };
 
 namespace yomitan_parser {

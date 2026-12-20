@@ -424,7 +424,9 @@ ProcessedFile process_meta_bank(const std::string& content) {
     }
 
     uint64_t offset = processed.data.size();
-    write_val<uint8_t>(processed.data, 3);
+    // Record type 3 holds binary freq and pitch meta, and ipa meta without tags as written before
+    // tags were stored; type 4 is ipa meta whose transcriptions each carry their tag names.
+    write_val<uint8_t>(processed.data, mode == "ipa" ? 4 : 3);
     write_val<uint16_t>(processed.data, expr.size());
     write_str(processed.data, expr);
     write_val<uint8_t>(processed.data, mode.size());
@@ -450,9 +452,14 @@ ProcessedFile process_meta_bank(const std::string& content) {
       write_val<uint16_t>(processed.data, pitch.reading.size());
       write_str(processed.data, pitch.reading);
       write_val<uint16_t>(processed.data, pitch.transcriptions.size());
-      for (std::string_view transcription : pitch.transcriptions) {
-        write_val<uint16_t>(processed.data, transcription.size());
-        write_str(processed.data, transcription);
+      for (const auto& transcription : pitch.transcriptions) {
+        write_val<uint16_t>(processed.data, transcription.ipa.size());
+        write_str(processed.data, transcription.ipa);
+        write_val<uint16_t>(processed.data, transcription.tags.size());
+        for (const auto& tag : transcription.tags) {
+          write_val<uint16_t>(processed.data, tag.size());
+          write_str(processed.data, tag);
+        }
       }
     }
 

@@ -88,6 +88,8 @@ struct hd_results {
   std::vector<hd_frequency> frequencies;
   std::vector<hd_pitch> pitches;
   std::vector<hd_str> transcriptions;
+  std::vector<hd_transcription_tags> transcription_tags;
+  std::vector<hd_str> tags;
 };
 
 struct hd_kanji_results {
@@ -204,8 +206,15 @@ static void build_frequencies(std::vector<hd_frequency_entry>& entries, std::vec
   tr.frequencies_count = term_result.frequencies.size();
 }
 
+struct TranscriptionStorage {
+  std::vector<hd_str>& transcriptions;
+  std::vector<hd_transcription_tags>& transcription_tags;
+  std::vector<hd_str>& tags;
+};
+
 static void build_pitches(std::vector<hd_pitch_entry>& entries, std::vector<hd_pitch>& pitches,
-                          std::vector<hd_str>& transcriptions, const TermResult& term_result, hd_term_result& tr) {
+                          TranscriptionStorage storage, const TermResult& term_result, hd_term_result& tr) {
+  auto& transcriptions = storage.transcriptions;
   size_t pitch_entry_start = entries.size();
   for (const auto& pitch_entry : term_result.pitches) {
     hd_pitch_entry p;
@@ -221,10 +230,17 @@ static void build_pitches(std::vector<hd_pitch_entry>& entries, std::vector<hd_p
 
     size_t transcription_start = transcriptions.size();
     for (const auto& transcription : pitch_entry.transcriptions) {
-      transcriptions.push_back(hd_str{transcription.c_str(), transcription.size()});
+      transcriptions.push_back(hd_str{transcription.ipa.c_str(), transcription.ipa.size()});
+      size_t tags_start = storage.tags.size();
+      for (const auto& tag : transcription.tags) {
+        storage.tags.push_back(hd_str{tag.c_str(), tag.size()});
+      }
+      storage.transcription_tags.push_back(
+          hd_transcription_tags{storage.tags.data() + tags_start, transcription.tags.size()});
     }
     p.transcriptions = transcriptions.data() + transcription_start;
     p.transcriptions_count = pitch_entry.transcriptions.size();
+    p.transcription_tags = storage.transcription_tags.data() + transcription_start;
 
     entries.push_back(p);
   }
@@ -244,6 +260,7 @@ hd_results* hd_query_run(const hd_query* q, const char* expression, const hd_ter
     size_t pitch_entry_count = 0;
     size_t pitch_count = 0;
     size_t transcription_count = 0;
+    size_t tag_count = 0;
     for (const auto& term_result : r->res) {
       glossaries_count += term_result.glossaries.size();
       freq_entry_count += term_result.frequencies.size();
@@ -254,6 +271,9 @@ hd_results* hd_query_run(const hd_query* q, const char* expression, const hd_ter
       for (const auto& pitch_entry : term_result.pitches) {
         pitch_count += pitch_entry.pitches.size();
         transcription_count += pitch_entry.transcriptions.size();
+        for (const auto& transcription : pitch_entry.transcriptions) {
+          tag_count += transcription.tags.size();
+        }
       }
     }
     r->glossary_entries.reserve(glossaries_count);
@@ -262,6 +282,8 @@ hd_results* hd_query_run(const hd_query* q, const char* expression, const hd_ter
     r->pitch_entries.reserve(pitch_entry_count);
     r->pitches.reserve(pitch_count);
     r->transcriptions.reserve(transcription_count);
+    r->transcription_tags.reserve(transcription_count);
+    r->tags.reserve(tag_count);
 
     for (const auto& term_result : r->res) {
       hd_term_result tr;
@@ -272,7 +294,7 @@ hd_results* hd_query_run(const hd_query* q, const char* expression, const hd_ter
 
       build_glossaries(r->glossary_entries, term_result, tr);
       build_frequencies(r->frequency_entries, r->frequencies, term_result, tr);
-      build_pitches(r->pitch_entries, r->pitches, r->transcriptions, term_result, tr);
+      build_pitches(r->pitch_entries, r->pitches, {r->transcriptions, r->transcription_tags, r->tags}, term_result, tr);
 
       r->term_results.push_back(tr);
     }
@@ -381,6 +403,8 @@ struct hd_lookup_results {
   std::vector<hd_frequency> frequencies;
   std::vector<hd_pitch> pitches;
   std::vector<hd_str> transcriptions;
+  std::vector<hd_transcription_tags> transcription_tags;
+  std::vector<hd_str> tags;
 };
 
 hd_lookup* hd_lookup_new(hd_query* q, hd_deinflector* d) {
@@ -411,6 +435,7 @@ static void marshal_lookup_results(hd_lookup_results* r) {
   size_t pitch_entry_count = 0;
   size_t pitch_count = 0;
   size_t transcription_count = 0;
+  size_t tag_count = 0;
   for (const auto& lookup_result : r->res) {
     if (const auto* candidate = best_trace_candidate(lookup_result)) {
       trace_count += candidate->trace.size();
@@ -424,6 +449,9 @@ static void marshal_lookup_results(hd_lookup_results* r) {
     for (const auto& pitch_entry : lookup_result.term.pitches) {
       pitch_count += pitch_entry.pitches.size();
       transcription_count += pitch_entry.transcriptions.size();
+      for (const auto& transcription : pitch_entry.transcriptions) {
+        tag_count += transcription.tags.size();
+      }
     }
   }
   r->trace.reserve(trace_count);
@@ -433,6 +461,8 @@ static void marshal_lookup_results(hd_lookup_results* r) {
   r->pitch_entries.reserve(pitch_entry_count);
   r->pitches.reserve(pitch_count);
   r->transcriptions.reserve(transcription_count);
+  r->transcription_tags.reserve(transcription_count);
+  r->tags.reserve(tag_count);
 
   for (const auto& lookup_result : r->res) {
     const auto& term_result = lookup_result.term;
@@ -459,7 +489,7 @@ static void marshal_lookup_results(hd_lookup_results* r) {
 
     build_glossaries(r->glossary_entries, term_result, lr.term);
     build_frequencies(r->frequency_entries, r->frequencies, term_result, lr.term);
-    build_pitches(r->pitch_entries, r->pitches, r->transcriptions, term_result, lr.term);
+    build_pitches(r->pitch_entries, r->pitches, {r->transcriptions, r->transcription_tags, r->tags}, term_result, lr.term);
 
     r->results.push_back(lr);
   }

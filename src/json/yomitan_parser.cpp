@@ -74,6 +74,7 @@ struct RawPitch {
 
 struct TranscriptionsArray {
   std::string_view ipa;
+  std::vector<std::string> tags;
 };
 
 struct RawIPA {
@@ -115,7 +116,7 @@ struct glz::meta<internal::RawPitch> {
 template <>
 struct glz::meta<internal::TranscriptionsArray> {
   using T = internal::TranscriptionsArray;
-  static constexpr auto value = object("ipa", glz::raw_string<&T::ipa>);
+  static constexpr auto value = object("ipa", glz::raw_string<&T::ipa>, "tags", &T::tags);
 };
 
 template <>
@@ -229,7 +230,10 @@ bool yomitan_parser::parse_ipa(std::string_view content, ParsedPitch& out) {
   }
 
   out.reading = parsed.reading;
-  out.transcriptions =
-      parsed.transcriptions | std::views::transform(&internal::TranscriptionsArray::ipa) | std::ranges::to<std::vector>();
+  out.transcriptions.clear();
+  out.transcriptions.reserve(parsed.transcriptions.size());
+  for (auto& transcription : parsed.transcriptions) {
+    out.transcriptions.push_back(ParsedTranscription{.ipa = transcription.ipa, .tags = std::move(transcription.tags)});
+  }
   return true;
 }
